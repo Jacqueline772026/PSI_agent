@@ -47,6 +47,9 @@ def is_formula(x):
     return isinstance(x, str) and x.startswith("=")
 
 
+_NAME_REF = re.compile(r"^=E(\d+)$")
+
+
 def is_number(x):
     return isinstance(x, (int, float)) and not isinstance(x, bool)
 
@@ -105,6 +108,13 @@ class Sheet:
             return None
         if is_formula(f):
             return self.gh(r) if re.fullmatch(rf"=G{r}&H{r}", f.replace("$", "")) else None
+        if f is None or (isinstance(f, str) and not f.strip()):
+            # 飞书导出有时不带公式缓存值（F 列 =G&H 读出来是 None），按 Excel & 语义用 G&H 拼回（2026-12-01 适配）
+            g, h = self.get(r, COL_G), self.get(r, COL_H)
+            if g is None and h is None:
+                return None
+            t = lambda x: str(x).upper() if isinstance(x, bool) else ("" if x is None else str(x))
+            return t(g) + t(h) or None
         return f
 
     def product_rows(self, label=None):
@@ -115,12 +125,20 @@ class Sheet:
 
 
 def load(path):
+    """读 PSI 表（公式原文）。飞书导出没有公式结果，公式格 = 还没填；周数列里的 '=SO FCST' 绝不能当成实际数。
+    只有产品名（E 列）的 '=E57' 这类引用会换成被引用的名字，方便显示。"""
     wb = openpyxl.load_workbook(path, read_only=True, data_only=False)
     sheets = {}
     for name in ALL_SHEETS:
         ws = wb[name]
         ws.reset_dimensions()  # 飞书导出不写 dimension，不重置只能读到 1 行
         rows = [[cell_text(x) for x in row] for row in ws.iter_rows(values_only=True)]
+        for row in rows:
+            for _ in range(20):  # 引用可能一层套一层
+                m = _NAME_REF.match(row[COL_E].replace("$", "")) if len(row) > COL_E and is_formula(row[COL_E]) else None
+                if not m or int(m.group(1)) > len(rows) or len(rows[int(m.group(1)) - 1]) <= COL_E:
+                    break
+                row[COL_E] = rows[int(m.group(1)) - 1][COL_E]
         sheets[name] = Sheet(name, rows)
     return sheets
 

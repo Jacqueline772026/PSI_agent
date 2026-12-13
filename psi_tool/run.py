@@ -96,11 +96,11 @@ def cross_check_lines(rows):
     return L
 
 
-def build(week, inbox, psi_path, config_path, mapping_path, ttl_root):
+def build(week, inbox, psi_path, config_path, mapping_path, ttl_root, accept_date=None):
     cfg = load_config(config_path)
     psi = load_psi(psi_path)
     mapper = Mapper(latest_ttl(ttl_root), mapping_path)
-    sources = {name: load_source(inbox, name, c, week) for name, c in cfg.items()}
+    sources = {name: load_source(inbox, name, c, week, accept_date) for name, c in cfg.items()}
 
     sheets = {}
     for name, res in sources.items():
@@ -281,7 +281,8 @@ def write_report(path, week, results, tables, comparisons, mapper):
         cmp = comparisons.get(sheet_name)
         cmp_txt = ("—" if not cmp else "PSI 里这周还没填，没比对" if cmp[0] == 0
                    else f"✅ {cmp[0]} 格一致" if not cmp[1] else f"⚠️ {len(cmp[1])}/{cmp[0]} 格不同")
-        status = "❌ 未收到" if not got else ("⚠️ 缺 " + "、".join(miss) if miss else "✅")
+        status = "❌ 未收到" if not got else ("⚠️ 缺 " + "、".join(miss) if miss
+                                             else "⚠️ 文件不全，见下" if any(p.short for p in got) else "✅")
         rows.append([sheet_name, status, "—" if t is None else t["so"].sum(), "—" if t is None else t["stock"].sum(),
                      unmatched, cmp_txt])
     L += [md_table(["PSI sheet", "文件", "SO 合计", "库存合计", "未匹配行", "和 PSI 比对"], rows), ""]
@@ -294,6 +295,8 @@ def write_report(path, week, results, tables, comparisons, mapper):
             L.append(f"- **{p.name}**：{files}{per}")
             for w in p.warnings:
                 L.append(f"  - ⚠️ {w}")
+            for w in p.skipped:
+                L.append(f"  - {'❌' if p.short else 'ℹ️'} 跳过：{w}")
         r, t = res["rows"], tables[sheet_name]
         if r is None:
             L += [""]
@@ -334,6 +337,43 @@ def write_report(path, week, results, tables, comparisons, mapper):
     Path(path).write_text("\n".join(L), encoding="utf-8")
 
 
+def write_subchannel(path, results, week):
+    """子渠道（GG/ROLV/Auchan/MAX/KTR）的分码 SO/库存 → subchannel.json（按周累积）。"""
+    import json
+    subs = {}
+    for sheet_name, res in results.items():
+        r = res.get("rows")
+        if r is None or "sub" not in r.columns:
+            continue
+        ok = r[r["status"].isin(["psi", "others", "unmatched"])]
+        for _, row in ok.iterrows():
+            code = row.get("psi_code")
+            code = "Others" if row["status"] == "unmatched" or pd.isna(code) or not code else str(code)
+            sub = str(row["sub"])
+            key = (code, sub)
+            if key not in subs:
+                subs[key] = {"so": 0, "stock": 0}
+            subs[key]["so"] += int(row.get("so", 0) or 0)
+            subs[key]["stock"] += int(row.get("stock", 0) or 0)
+    if not subs:
+        return
+    path = Path(path)
+    data = {}
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+    wk = str(week)
+    present = {sub for _, sub in subs} | {"MICHAIN_SO", "MICHAIN_STOCK"}  # 后两个是没分出 GG / ROLV 的旧记录
+    data[wk] = {code: kept for code, old in data.get(wk, {}).items()
+                if (kept := {k: v for k, v in old.items() if k not in present})}  # 重跑时先清掉旧数
+    for (code, sub), v in subs.items():
+        data[wk].setdefault(code, {})[sub] = v
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
 def main():
     ap = argparse.ArgumentParser(description="PSI 周报处理")
     ap.add_argument("--week", type=int, required=True)
@@ -344,9 +384,10 @@ def main():
     ap.add_argument("--ttl-dir", default=str(TTL_DIR))
     ap.add_argument("--out", default=str(OUTPUT))
     ap.add_argument("--compare", action="store_true", help="和 PSI 导出里该周已填的数比对")
+    ap.add_argument("--accept-date", help="正则：路径匹配的文件就算日期不是这一周也照读（确认是客户写错日期时用），如 'Rolv/Stock_collect'")
     a = ap.parse_args()
 
-    results, mapper = build(a.week, a.inbox, a.psi, a.config, a.mapping, a.ttl_dir)
+    results, mapper = build(a.week, a.inbox, a.psi, a.config, a.mapping, a.ttl_dir, a.accept_date)
     tables = {k: summarize(v) for k, v in results.items()}
     comparisons = {k: compare(results[k], t, a.week) for k, t in tables.items() if a.compare and t is not None}
     out = Path(a.out)
@@ -354,6 +395,14 @@ def main():
     paste, report = out / f"W{a.week}_paste.xlsx", out / f"W{a.week}_report.md"
     write_paste(paste, results, tables, a.week)
     write_report(report, a.week, results, tables, comparisons, mapper)
+    from checks.preflight import record_run
+    gaps = {k: dict(why=[w for p in v["parts"] if p.short for w in p.skipped + p.warnings],
+                    so=int(tables[k]["so"].sum()), stock=int(tables[k]["stock"].sum()))
+            for k, v in results.items() if tables[k] is not None and any(p.short for p in v["parts"])}
+    record_run(a.week, gaps)
+    # 子渠道快照（GG/ROLV/Auchan/MAX/KTR），供看板渠道矩阵细化
+    from psi_tool.paths import DATA
+    write_subchannel(DATA / "subchannel.json", results, a.week)
     st, stock, notes = build_db(a.week, a.inbox, a.psi)
     db_cmp = compare_db(a.psi, a.week, st, stock) if a.compare else None
     write_db_paste(paste, st, stock)
@@ -372,6 +421,8 @@ def main():
     text += [""] + identity_lines(ident, a.week, db, md_table, "工具结果")
     report.write_text("\n".join(text[:at] + db_report(a.week, st, stock, notes, db_cmp) + text[at:]), encoding="utf-8")
     print(f"待粘贴表：{paste}\n核对报告：{report}")
+    for k, g in gaps.items():
+        print(f"❌ {k} 文件不全：" + "；".join(g["why"]))
     for k, (n, d, _) in (db_cmp or {}).items():
         print(f"  {k}: 比对 {n} 组，不一致 {len(d)}")
     for k, (n, d) in comparisons.items():

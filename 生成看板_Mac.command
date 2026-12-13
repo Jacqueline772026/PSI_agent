@@ -15,7 +15,14 @@ ARGS=(-m tools.dashboard)
 [[ "$WEEK" =~ ^[0-9]+$ ]] && ARGS+=(--week "$WEEK")
 ERR="$(mktemp)"
 echo "正在生成（大约 1 分钟）..."
-if ! OUT="$(.venv/bin/python "${ARGS[@]}" 2>"$ERR")"; then
+OUT="$(.venv/bin/python "${ARGS[@]}" 2>"$ERR")"; CODE=$?
+if [ $CODE -eq 3 ]; then  # 数还没齐
+  echo "$OUT"
+  read -r -p "要先出一份草稿看看吗？输入 y 回车出草稿，直接回车退出：" YES
+  [[ "$YES" =~ ^[Yy]$ ]] || exit 0
+  OUT="$(.venv/bin/python "${ARGS[@]}" --draft 2>"$ERR")"; CODE=$?
+fi
+if [ $CODE -ne 0 ]; then
   echo "生成失败，详细信息："; cat "$ERR"; read -r -p "按回车关闭"; exit 1
 fi
 HTML="$(printf '%s\n' "$OUT" | tail -1)"

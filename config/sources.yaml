@@ -29,7 +29,8 @@
 EURO_TEL:
   folder: OM/EURO
   psi_sheet: EURO
-  file: '.*xiaomi_tele[ _]*w?{week}(?![0-9]).*\.xlsx'
+  # W47 起客户改名为 xiaomi_w47.xlsx（没有 tele 段），tele 可有可无（2026-11-26 适配）
+  file: '.*xiaomi[ _]*(?:tele[ _]*)?w?{week}(?![0-9]).*\.xlsx'
   sheet: 0
   header: ['Kod EAN/UPC', 'Sprzedaż', 'Stan']
   key: {type: EAN, column: 'Kod EAN/UPC'}
@@ -67,7 +68,7 @@ MSH:
   folder: OM/MSH
   psi_sheet: MSH
   # 有 Total sheet、统计日期是当周的才算。单独的 "Raport Xiaomi POCO" 不读：MSH 主表 Total 里本来就有 POCO 那一段
-  file: '(?!.*POCO).*Raport Xiaomi.*\.xlsx'
+  file: '(?!.*POCO).*Raport (?:W?\d+ )?Xiaomi.*\.xlsx'   # W49 叫 Raport W49 Xiaomi - 1.xlsx
   sheet: any   # W42 及以前叫 Total，W43 起叫 Total_artykuły
   header: ['EAN', 'Grupa towarowa', 'Ilość', 'Stan magazynowy']
   # W43 起的新格式没有 Grupa towarowa 列：没法按品类筛，只留能查到代码的行，再按名称去掉穿戴和配件
@@ -108,6 +109,7 @@ XKOM_TAB:
 KTR:
   folder: OM/KTR
   psi_sheet: OM Others
+  sub_label: KTR
   file: '.*Raport Xiaomi 20\d\d\.Q\d.*\.xlsx'   # 原始文件名没有周数，靠表头 stan W{N} 认周
   sheet: 0
   header: ['EAN', 'kategoria_nazwa', 'stan W{week}', 'sprzedaż W{week}']
@@ -121,6 +123,7 @@ KTR:
 MAX:
   folder: OM/MAX
   psi_sheet: OM Others
+  sub_label: MAX
   file: '.*Xiaomi_{week}_2026_GT_Group.*\.xlsx'
   sheet: 0
   header: ['Nazwa', 'EAN', 'Stan magazynowy', 'Sprzedaż']
@@ -133,8 +136,10 @@ MAX:
 AUCHAN:
   folder: OM/Auchan
   psi_sheet: OM Others
+  sub_label: Auchan
   file: '.*Xiaomi T{week} .*\.xlsx'
-  sheet: 0
+  # W47 起收到的是手工加过列的副本（第一张是加工页），按名字读原始数据页 Sheet 1（2026-11-26 适配）
+  sheet: 'Sheet 1'
   header: ['ILOŚĆ  R', 'Zapas Bieżący Ilość', 'Zapas Magazynowy Ilość']
   key: {type: EAN, column: 2}
   name: 1
@@ -147,6 +152,7 @@ MICHAIN_SO:
   folder: OM/{michain}   # GG 或 ROLV，按文件里的 Customer Name 区分
   psi_sheet: Michain
   file: 'SO_collect__Qty\.xlsx'
+  expect_files: 2   # GG + ROLV，少一份就报
   week_in_path: 'W{week}(?![0-9])'
   multiple: true
   sheet: 'So Qty'
@@ -161,9 +167,11 @@ MICHAIN_STOCK:
   folder: OM/{michain}   # GG 或 ROLV，按文件里的 Customer Name 区分
   psi_sheet: Michain
   file: 'Stock_collect\.xlsx'
+  expect_files: 2   # GG + ROLV，少一份就报
   week_in_path: 'W{week}(?![0-9])'
   multiple: true
-  sheet: 0
+  # W47 起第一张是手工加工页（没有 69 Code），按名字读原始数据页（2026-11-26 适配）
+  sheet: 'Interface Original Stocks'
   header: ['Product ID', 'Stock QTY', 'E/T']
   key: {type: TTL_ID, column: 'Product ID', fallback: '69 Code'}
   name: 'Product Name'
@@ -179,7 +187,7 @@ PLAY:
   header: ['SKU', 'Model', 'SPRZEDAŻ', 'STOCK']
   key: {type: PLAY_SKU, column: SKU}
   name: Model
-  exclude_name: 'UZZ\s*$'   # 胡佳琪 2026-11-04 确认不计入（含义待问）
+  # 2026-12-01 规则变更：只排除穿戴/生态/配件（mapping 里 category=exclude）；UZZ 版本从 2026-11-04 的"不计入"改为计入（映射到主机型码）
   so: 'SPRZEDAŻ'
   stock: STOCK
   others: false

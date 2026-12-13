@@ -162,9 +162,19 @@ def im_st(path):
                          "L": df["EAN"].map(ean), "P": df["INVOICEDATE"].map(to_date)})
 
 
+def im_imei_detail(path):
+    """按列名找完整明细页：W48 起收到的是手工加过透视表的副本，第一张 sheet 是透视（2026-11-30 适配）。"""
+    need = {"model", "CUSTOMER NAME", "Q SOLD", "MFR PART", "INVOICE DAY"}
+    raw, h = next((d, i) for d in pd.read_excel(path, sheet_name=None, header=None, dtype=object).values()
+                  for i in range(min(10, len(d))) if need <= {str(x).strip() for x in d.iloc[i]})
+    df = raw.iloc[h + 1:].copy()
+    df.columns = [str(x).strip() for x in raw.iloc[h]]
+    return df
+
+
 def im_imei(path):
     """IMEI List：一行一个串号（Q SOLD 多为 1，退货为负），按 型号 + 客户 + EAN + 日期 汇总成和 Mobility 表一样的行。"""
-    df = pd.read_excel(path, sheet_name=0, dtype=object)
+    df = im_imei_detail(path)
     df = df[df["model"].notna()].copy()
     for c in ("model", "CUSTOMER NAME"):
         df[c] = df[c].astype(str).str.split().str.join(" ")  # 原表里有双空格，PSI 里是单空格（工具表2 按单空格查）
@@ -188,7 +198,7 @@ def im_crosscheck(inbox, week):
     a, b = by_key(im_st(mob[0])), by_key(im_imei(imei[0]))
     j = pd.concat([a.rename("m"), b.rename("i")], axis=1).fillna(0)
     j = j[j["m"] != j["i"]]
-    raw = pd.read_excel(imei[0], sheet_name=0, dtype=object)
+    raw = im_imei_detail(imei[0])
     raw["EAN"] = raw["MFR PART"].map(ean).astype(str)
     raw["CUSTOMER NAME"] = raw["CUSTOMER NAME"].astype(str).str.split().str.join(" ")
     out = []
@@ -247,8 +257,10 @@ def mark_im_files(inbox, week, diffs, out_dir):
 
 
 def im_stock(path):
-    raw = pd.read_excel(path, sheet_name=0, header=None, dtype=object)
-    h = next(i for i in range(10) if str(raw.iat[i, 0]).strip() == "Row Labels")
+    # W48 起收到的是手工加过透视表的副本，第一张是透视（2026-11-30 适配）：按列名找 Row Labels/Stock/EAN 明细页
+    need = {"Row Labels", "Stock", "EAN"}
+    raw, h = next((d, i) for d in pd.read_excel(path, sheet_name=None, header=None, dtype=object).values()
+                  for i in range(min(10, len(d))) if need <= {str(x).strip() for x in d.iloc[i]})
     df = raw.iloc[h + 1:]
     cols = [str(x).strip() for x in raw.iloc[h]]
     df.columns = cols

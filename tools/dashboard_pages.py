@@ -10,7 +10,7 @@ from pathlib import Path
 import openpyxl
 import pandas as pd
 
-from checks.structure_check import COL_E, COL_H, load
+from checks.structure_check import COL_E, COL_G, COL_H, load
 from psi_tool.mapping import canonical
 from psi_tool.paths import DATA
 from psi_tool.sources import week_range
@@ -232,6 +232,75 @@ def parse_roadmap(path, psi_path):
     return out
 
 
+def parse_psi_roadmap(psi_path):
+    """PSI 表里内置的 roadmap 页（2026-11-26 起）：品类 | 档位 | 项目名称 | 项目代码 | 1月…12月。
+    事件格的文字（SI 等）+ 格子颜色（Pending / Meet ERP 等，图例在表右侧）都算事件。
+    项目代码展开成 PSI 里的完整代码（P17 → P176+128、P178+256），退市页才能对上库存。"""
+    psi = load(psi_path)
+    projects = {}
+    codes = set()
+    for s in OM + OP:
+        sh = psi[s]
+        for r in sh.product_rows("SO"):
+            c = sh.code(r)
+            codes.add(c)
+            projects.setdefault(str(sh.get(r, COL_G)).replace(" ", ""), []).append(c)
+    wb = openpyxl.load_workbook(psi_path, read_only=False, data_only=True)
+    if "roadmap" not in wb.sheetnames:
+        return []
+    ws = wb["roadmap"]
+    # 右侧图例：色块格的文字即状态；没有文字的色块取同一行另一列的标签（灰 = Not Meet ERP）
+    legend = {}
+    for row in ws.iter_rows(min_row=1, max_row=6, min_col=17):
+        cells = [c for c in row]
+        for cell in cells:
+            t = str(cell.value or "").strip()
+            rgb = getattr(cell.fill.start_color, "rgb", None) if cell.fill else None
+            if not t or not isinstance(rgb, str) or rgb in ("FFFFFFFF", "00000000"):
+                continue
+            legend[rgb] = t
+        for cell in cells:  # 白底标签格：配同一行的无字色块
+            t = str(cell.value or "").strip()
+            rgb = getattr(cell.fill.start_color, "rgb", None) if cell.fill else None
+            if t and (not isinstance(rgb, str) or rgb in ("FFFFFFFF", "00000000")):
+                for other in cells:
+                    o_rgb = getattr(other.fill.start_color, "rgb", None) if other.fill else None
+                    if isinstance(o_rgb, str) and o_rgb not in ("FFFFFFFF", "00000000") and not str(other.value or "").strip():
+                        legend.setdefault(o_rgb, t)
+    head = [str(ws.cell(2, c).value or "").strip() for c in range(1, ws.max_column + 1)]
+    month_cols = {c: int(m[:-1]) for c, m in enumerate(head, 1) if m.endswith("月") and m[:-1].isdigit()}
+    year = dt.date.today().year
+    out = []
+    for r in range(3, ws.max_row + 1):
+        proj = str(ws.cell(r, 4).value or "").replace(" ", "").strip()
+        if not proj:
+            continue
+        name = str(ws.cell(r, 3).value or "").strip()
+        series = str(ws.cell(r, 2).value or "").strip()
+        sheet = "Tab" if "平板" in str(ws.cell(r, 1).value or "") else "Smartphone"
+        # 每月取事件：文字优先于颜色；连续相同的合并到起始月，时间线才读得清
+        events = []
+        for c, mo in sorted(month_cols.items()):
+            cell = ws.cell(r, c)
+            t = str(cell.value or "").strip()
+            rgb = getattr(cell.fill.start_color, "rgb", None) if cell.fill else None
+            label = t or (legend.get(rgb) if isinstance(rgb, str) else "")
+            if not label or rgb == "FFFFFFFF":
+                continue
+            if events and events[-1][1] == label:
+                continue  # 和上月相同，合并
+            events.append((dt.date(year, mo, 1), label))
+        full = projects.get(proj) or ([proj] if proj in codes else [])
+        for code in full or [proj]:
+            if not code:
+                continue
+            mem = code[len(proj):] if code.startswith(proj) else ""
+            out.append(dict(sheet=sheet, series=series, rrp=None, name=name,
+                            model=f"{proj} {mem}".strip(), code=code, in_psi=code in codes,
+                            events=events, price=[]))
+    return out
+
+
 def classify_event(text):
     t = text.lower()
     if "eol" in t:
@@ -268,9 +337,10 @@ def page_roadmap(d, week, roadmap, roadmap_name):
             if s is not None:
                 row["left_at_end"] = s.stock - s.avg4 * weeks_left
             exiting.append(row)
-        elif start:
-            row["start"] = start
-            launching.append(row)
+        else:
+            if start:
+                row["start"] = start
+            launching.append(row)  # 没有文字事件的项目也列出来（时间线为空）
 
     def timeline(ev):
         return " → ".join(f"{t:%y-%m} {esc(k)}" for t, k in ev) or "—"
@@ -292,7 +362,7 @@ def page_roadmap(d, week, roadmap, roadmap_name):
     exit_html = "".join(rows) or "<tr><td colspan='10'>Roadmap 里没有 last buy / EOL 的机型。</td></tr>"
 
     rows = []
-    for r in sorted(launching, key=lambda r: r["start"][0]):
+    for r in sorted(launching, key=lambda r: r["start"][0] if r.get("start") else dt.date(2100, 1, 1)):
         m = r["m"]
         rows.append(f"<tr><td>{esc(m['name'] or 'TBD')}<div class='code'>{esc(m['model'])} → {esc(m['code'])}</div></td>"
                     f"<td>{esc(m['series'] or '')}</td><td class='num'>{esc(str(m['rrp'] or ''))}</td>"
@@ -367,3 +437,96 @@ def page_quality(d, week, n=8):
 占比高说明很多型号没对上 PSI 的行，可能是新品没加行或映射缺失。库存恒等式等更细的检查见每周的核对报告（W{{周}}_report.md）。</p>
 <div class="scroll"><table><thead><tr><th>渠道</th>{head}<th class="num">本周 Others 占比</th></tr></thead>
 <tbody>{''.join(rows)}</tbody></table></div></div>"""
+
+
+# ---------- G. SO 归因与渠道 ----------
+
+def page_so_moves(d, week):
+    sheets = filled_sheets(d, week)
+    so = d[(d.lab == "SO") & d.sheet.isin(sheets) & (d.code != "Others")]
+    cur = so[so.w == week].groupby(["code", "name"]).v.sum()
+    prev = so[so.w == week - 1].groupby(["code", "name"]).v.sum()
+    idx = cur.index.union(prev.index)
+    cur, prev = cur.reindex(idx).fillna(0), prev.reindex(idx).fillna(0)
+    avg4 = so[so.w.between(week - 4, week - 1)].groupby(["code", "name"]).v.sum().reindex(idx).fillna(0) / 4
+    # 每个代码按渠道的环比增量（找"增量最大渠道"）
+    by_sheet = so[so.w.isin([week - 1, week])].pivot_table(index=["code", "name", "sheet"], columns="w", values="v",
+                                                           aggfunc="sum").fillna(0)
+    by_sheet = by_sheet.reindex(columns=[week - 1, week], fill_value=0)
+    top_sheet = {}
+    for (c, n, s), r in by_sheet.iterrows():
+        delta = r[week] - r[week - 1]
+        key = (c, n)
+        if key not in top_sheet or abs(delta) > abs(top_sheet[key][1]):
+            top_sheet[key] = (s, delta)
+
+    def why(c, p, p4):
+        if p == 0 and c > 0:
+            return ("info", "新品爬坡" if p4 == 0 else "上周无量")
+        if c == 0 and p > 0:
+            return ("critical", "本周断档")
+        if p == 0:  # c 也是 0
+            return ("good", "无量")
+        r = c / p - 1
+        if abs(c - p) < 20:
+            return ("good", "小基数波动")
+        if r >= 0.6:
+            return ("info", "新品爬坡" if (p < 100 or c > 2.5 * max(p4, 1)) else "放量")
+        if r <= -0.3:
+            return ("warning", "回落/新品分流")
+        return ("good", "正常波动")
+
+    rows = []
+    movers = sorted(idx, key=lambda k: -abs(cur[k] - prev[k]))[:12]
+    for k in movers:
+        c, p = float(cur[k]), float(prev[k])
+        s, delta = top_sheet.get(k, ("—", 0))
+        kind, label = why(c, p, float(avg4[k]))
+        rows.append(f"<tr><td>{esc(k[1] or k[0])}</td><td><div class='code'>{esc(k[0])}</div></td>"
+                    f"<td class='num'>{fmt(p)}</td><td class='num'>{fmt(c)}</td><td class='num'>{fpct(c / p - 1 if p else None)}</td>"
+                    f"<td>{esc(s)} <span class='code'>{delta:+.0f}</span></td><td>{badge(kind, label)}</td></tr>")
+    moves_html = "".join(rows) or "<tr><td colspan='7'>本周没填 SO</td></tr>"
+
+    tot = so[so.w == week].v.sum()
+    rows = []
+    for s in OM + OP:
+        if s not in sheets:
+            continue
+        c = so[(so.w == week) & (so.sheet == s)].v.sum()
+        p = so[(so.w == week - 1) & (so.sheet == s)].v.sum()
+        share = c / tot if tot else 0
+        bar = f"<span style='display:inline-block;width:{share * 120:.0f}px;height:9px;border-radius:5px;background:var(--series-1)'></span>"
+        rows.append(f"<tr><td>{esc(s)}</td><td>{'公开市场' if s in OM else '运营商'}</td>"
+                    f"<td class='num'>{fmt(c)}</td><td class='num'>{fmt(p)}</td><td>{bar} <span class='code'>{share:.0%}</span></td>"
+                    f"<td class='num'>{fpct(c / p - 1 if p else None)}</td></tr>")
+    share_html = "".join(rows) or "<tr><td colspan='6'>本周没填 SO</td></tr>"
+
+    chns = [s for s in OM + OP if s in sheets]
+    head = "".join(f"<th class='num'>{esc(s)}</th>" for s in chns)
+    rows = []
+    for k in movers[:10]:
+        cells = []
+        best, bv = "—", -1
+        for s in chns:
+            v = float(by_sheet.loc[(k[0], k[1], s), week]) if (k[0], k[1], s) in by_sheet.index else 0
+            if v > bv:
+                best, bv = s, v
+            cells.append(f"<td class='num'>{'·' if not v else fmt(v)}</td>")
+        rows.append(f"<tr><td>{esc(k[1] or k[0])}<div class='code'>{esc(k[0])}</div></td>{''.join(cells)}"
+                    f"<td class='num'>{fmt(cur[k])}</td><td>{esc(best)}</td></tr>")
+    matrix_html = "".join(rows) or f"<tr><td colspan='{len(chns) + 3}'>—</td></tr>"
+
+    return f"""
+<div class="card"><h2>本周 SO 环比归因（涨跌 TOP 12）</h2>
+<p class="hint">和上周（W{week - 1}）比，按变化台数排序。归因规则：上周为 0 看近 4 周（0 → 新品爬坡）；环比 ≥ +60% 且小基数或远超近 4 周均值 → 新品爬坡；
+≤ −30% → 回落/新品分流；变化不到 20 台 → 小基数波动。"增量最大渠道"是这台机型本周比上周多卖（或少卖）最多的渠道。</p>
+<div class="scroll"><table><thead><tr><th>机型</th><th>代码</th><th class="num">上周</th><th class="num">本周</th>
+<th class="num">环比</th><th>增量最大渠道</th><th>归因</th></tr></thead><tbody>{moves_html}</tbody></table></div></div>
+<div class="card"><h2>渠道占比（本周 SO）</h2>
+<p class="hint">只算本周已填 SO 的渠道；环比对比上周同一渠道。</p>
+<div class="scroll"><table><thead><tr><th>渠道</th><th>类型</th><th class="num">本周 SO</th><th class="num">上周 SO</th><th>占比</th>
+<th class="num">环比</th></tr></thead><tbody>{share_html}</tbody></table></div></div>
+<div class="card"><h2>涨跌 TOP 10 × 渠道拆分</h2>
+<p class="hint">机型在各渠道本周的 SO（· 表示该渠道没有量）。看"增量最大渠道"以外谁在接。</p>
+<div class="scroll"><table><thead><tr><th>机型</th>{head}<th class="num">合计</th><th>最大渠道</th></tr></thead>
+<tbody>{matrix_html}</tbody></table></div></div>"""

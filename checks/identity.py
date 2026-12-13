@@ -19,6 +19,7 @@ import re
 import openpyxl
 from openpyxl.utils import column_index_from_string
 
+from checks.preflight import repeated
 from checks.structure_check import COL_LABEL, is_number, load
 from psi_tool.paths import PSI_FILE
 
@@ -206,7 +207,8 @@ def check(psi, db, week, current=None, sheets=OM + OP):
         s = psi[name]
         ev = StEvaluator(s, db)
         c, p = s.week_col(week), s.week_col(week - 1)
-        res = dict(checked=0, flagged=[], fcst=[], unknown=0)
+        res = dict(checked=0, flagged=[], fcst=[], unknown=0, repeat=repeated(s, "ST", week),
+                   db_st=sum(q for (w, _, ka), q in db.qty.items() if w == week and ka == s.name) if name in OM else None)
         for code, b in blocks(s).items():
             if not all(k in b for k in ("ST", "SO", "Channel Inventory Actual")):
                 continue
@@ -287,6 +289,9 @@ def report_lines(res, week, db, md_table, source):
         rows.append([name, r["checked"], state, len(r["fcst"]) or "", r["unknown"] or ""])
     L += [md_table(["sheet", "可比对代码", "超阈值", "ST 仍是预测值", "ST 算不出"], rows), ""]
     for name, r in res.items():
+        if r["repeat"] is not None:
+            tail = f"按 DB ST 页算应为 {r['db_st']:.0f}" if r["db_st"] else "请核对"
+            L += [f"- ❌ **{name}：ST 整列和 W{week - 1} 一模一样（合计 {r['repeat']:.0f}），像是贴了上周的数**，{tail}", ""]
         if r["flagged"]:
             L += [f"**{name}**", "", md_table(["代码", "上周库存", "ST", "ST 来源", "SO", "本周库存", "偏差", "可能原因"],
                                                [[x["code"], int(x["prev"]), int(x["st"]), x["st_from"], int(x["so"]),

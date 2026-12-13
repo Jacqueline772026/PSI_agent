@@ -64,6 +64,8 @@ class SourceResult:
     raw_total_stock: float = 0
     period: tuple = None  # (from, to)
     warnings: list = field(default_factory=list)
+    skipped: list = field(default_factory=list)  # 日期不是这一周、没读的文件
+    short: bool = False  # 文件数比 expect_files 少
     name_excluded: pd.DataFrame = None  # 被 exclude_name 丢掉的行（给防串检查用）
 
 
@@ -226,7 +228,39 @@ def normalize_key(x, key_type, add_6=False):
     return s.upper() if key_type.endswith("_NAME") else s
 
 
-def load_source(root, name, cfg, week):
+def skipped_qty(raw, h, cfg):
+    """被跳过的文件里有多少台（按筛选条件），写进提醒里，好判断漏了多少。"""
+    try:
+        body = raw.iloc[h + 1:]
+        if cfg.get("include"):
+            c = column(raw, h, cfg["include"]["column"])
+            body = body[body.iloc[:, c].astype(str).str.contains(cfg["include"]["regex"], regex=True, flags=re.I)]
+        out = []
+        for f, word in (("so", "SO"), ("stock", "库存")):
+            specs = cfg.get(f) or []
+            specs = specs if isinstance(specs, list) else [specs]
+            if specs:
+                n = sum(to_number(body.iloc[:, column(raw, h, x)]).sum() for x in specs)
+                out.append(f"{word} {n:.0f}")
+        return " / ".join(out)
+    except KeyError:
+        return ""
+
+
+def sub_channel(path, cfg, name, customers=()):
+    """子渠道：一个来源有几家（Michain = GG + ROLV）时，看客户名，再看文件夹和文件名；其余用 cfg.sub_label。"""
+    if cfg.get("multiple"):
+        for text in [*customers, f"{path.parent.name}/{path.name}"]:
+            t = str(text).lower()
+            if "rolv" in t:
+                return "ROLV"
+            if re.search(r"gg ?media|\bgg\b|_gg|^gg", t):
+                return "GG"
+    return cfg.get("sub_label", name)
+
+
+def load_source(root, name, cfg, week, accept_date=None):
+    """accept_date：正则，路径匹配的文件即使日期不是这一周也照读（客户把日期写错时用）。"""
     # 列名里的 {week} 直接替换；正则里的 {week} 由 week_regex 处理
     cfg = {**cfg, **{k: fmt(cfg[k], week) for k in ("header", "so", "stock") if k in cfg}}
     res = SourceResult(name, cfg["psi_sheet"])
@@ -269,9 +303,17 @@ def load_source(root, name, cfg, week):
             h = 0
         period = detect_period(raw, h, cfg.get("period"))
         ok = period_ok(period, week)
-        if ok is False:
-            continue  # 别的周的文件
+        if ok is False and not (accept_date and re.search(accept_date, str(path), re.I)):
+            # 别的周的文件，不读；但要说出来，不然客户写错日期时会悄悄漏数
+            where = f"{path.parent.name}/{path.name}"
+            qty = skipped_qty(raw, h, cfg)
+            res.skipped.append(f"`{where}` 里的日期是 {period[0]} ~ {period[1]}，不在 W{week}，没有计入"
+                               + (f"（{qty}）" if qty else ""))
+            continue
         frames.append((path, raw, h, period, alt))
+    if cfg.get("expect_files") and len(frames) < cfg["expect_files"]:
+        res.short = True
+        res.warnings.append(f"应有 {cfg['expect_files']} 份文件，只读到 {len(frames)} 份")
     if not frames:
         res.warnings.append("没找到当周文件")
         return res
@@ -305,7 +347,10 @@ def load_source(root, name, cfg, week):
             continue
         keys = [normalize_key(x, cfg["key"]["type"], cfg.get("ean_add_6")) for x in body.iloc[:, c_key]]
         if cfg["key"].get("fallback"):
-            c_fb = column(raw, h, cfg["key"]["fallback"])
+            try:
+                c_fb = column(raw, h, cfg["key"]["fallback"])
+            except KeyError:  # 备用列缺了不影响读取
+                c_fb = c_key
             keys = [k or normalize_key(x, cfg["key"]["type"], cfg.get("ean_add_6"))
                     for k, x in zip(keys, body.iloc[:, c_fb])]
         # also：主识别码在 mapping 里查不到时，按顺序再用这几列查（Orange = 物料号 → BSCS 码 → 名称）
@@ -358,6 +403,8 @@ def load_source(root, name, cfg, week):
             keep &= ~hit
         df = df[keep].copy()
         df["file"] = path.name
+        cust = [c for c in range(raw.shape[1]) if str(raw.iat[h, c]).strip() in ("Customer Name", "RMS Customer Name")]
+        df["sub"] = sub_channel(path, cfg, name, raw.iloc[h + 1:, cust[0]].dropna().unique()[:3] if cust else ())
         df["drop_unmatched"] = alt
         parts.append(df)
     if parts:

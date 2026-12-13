@@ -60,6 +60,8 @@ def templates(path, name):
     ws.reset_dimensions()
     last, per_db = 0, {}
     for row in ws.iter_rows(min_row=3):
+        if len(row) < 2:  # 飞书导出末尾会有空行
+            continue
         a, b = row[0].value, row[1].value
         if isinstance(a, (int, float)) and b:
             last = row[0].row

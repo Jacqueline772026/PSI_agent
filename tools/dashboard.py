@@ -1,7 +1,7 @@
 """PSI 看板：从 PSI 导出生成一个本地 HTML 文件，用浏览器打开就能看。
 
-六页：周度总览、库存健康、预警清单、新品与退市（关联 数据/参考/Roadmap 里最新的 Roadmap）、预测准确度、数据质量。
-后五页在 tools/dashboard_pages.py。
+八页：周度总览、库存健康、预警清单、SO 归因与渠道、SO 预实分析、新品与退市、预测准确度、数据质量。
+后七页在 tools/dashboard_pages.py。
 
 数据只在本地：HTML 里内嵌了这一周的汇总数，不联网、不上传。发给别人走飞书或公司渠道。
 
@@ -25,23 +25,27 @@ from pathlib import Path
 import openpyxl
 import pandas as pd
 
+from checks.preflight import check_dashboard
 from checks.structure_check import COL_C, COL_E, COL_LABEL, OTHERS, is_number, load
 from psi_tool.paths import PSI_FILE, ROOT
 from psi_tool.sources import week_range
 from tools import dashboard_pages as pages
+from tools import so_review
+from tools.dashboard_sofc import page_sofc
 
 OM = ["EURO", "MEX", "MSH", "X-KOM", "Michain", "OM Others"]
 OP = ["Play", "TMO", "Plus", "Orange"]
 LABELS = {"SO": "SO", "Channel Inventory Actual": "库存", "SO FCST": "预测"}
 SERIES = {"RM Note": "Redmi Note", "Redmi": "Redmi", "xiaomi": "Xiaomi", "POCO": "POCO", "pad": "Pad"}
 TREND_WEEKS = 16
+EXIT_NOT_READY = 3  # 数还没齐，没出看板（双击脚本靠这个码问要不要出草稿）
 DOS_HIGH, DOS_LOW = 120, 21  # 可卖天数超过 120 天提示压货，低于 21 天提示断货风险（阈值待和导师确认）
 MOVE_PCT = 0.2  # 环比变化超过 20% 才提示
 
 
-def extract(psi_path):
+def extract(psi_path, psi=None):
     """PSI 各 KA 页 → 长表：sheet、渠道、代码、产品、系列、指标、周、数值（只取手填的数值，公式格跳过）。"""
-    psi = load(psi_path)
+    psi = psi or load(psi_path)
     rows = []
     for name in OM + OP:
         sh = psi[name]
@@ -94,17 +98,18 @@ def build(d, db, week):
         avg4 = sum(total(so, w, sheets) for w in range(week - 3, week + 1)) / 4
         fcst = total(fc, week, sheets)
         stock = total(inv, week, sheets)
-        return dict(label=label, so=cur, wow=pct(cur, prev), vs4=pct(cur, avg4), fcst=pct(cur, fcst) if fcst else None,
+        return dict(label=label, so=cur, prev=prev, wow=pct(cur, prev), vs4=pct(cur, avg4), fcst=pct(cur, fcst) if fcst else None,
                     stock=stock, dos=stock / avg4 * 7 if avg4 else None, n=len(sheets))
 
     kpis = [kpi(OM + OP, "全部"), kpi(OM, "公开市场"), kpi(OP, "运营商")]
     dbw = db[db.w == week].v.sum()
     dbp = db[db.w == week - 1].v.sum()
-    db_kpi = dict(stock=dbw, wow=pct(dbw, dbp), by=db[db.w == week].groupby("db").v.sum().to_dict())
+    db_kpi = dict(stock=dbw, prev=dbp, wow=pct(dbw, dbp), by=db[db.w == week].groupby("db").v.sum().to_dict())
 
     trend = {}
     for ch, sheets in (("公开市场", OM), ("运营商", OP)):
-        trend[ch] = dict(so=[total(so, w, sheets) for w in weeks], stock=[total(inv, w, sheets) for w in weeks])
+        trend[ch] = dict(so=[total(so, w, [s for s in sheets if sheets_ok[s]]) for w in weeks],  # 没填的页各周都不算，免得最后一周假跌
+                         stock=[total(inv, w, [s for s in sheets if sheets_ok[s]]) for w in weeks])
 
     # 分渠道
     channels = []
@@ -112,7 +117,7 @@ def build(d, db, week):
         cur, prev = total(so, week, [s]), total(so, week - 1, [s])
         avg4 = sum(total(so, w, [s]) for w in range(week - 3, week + 1)) / 4
         fcst, stock = total(fc, week, [s]), total(inv, week, [s])
-        channels.append(dict(sheet=s, ch="公开市场" if s in OM else "运营商", filled=sheets_ok[s], so=cur,
+        channels.append(dict(sheet=s, ch="公开市场" if s in OM else "运营商", filled=sheets_ok[s], so=cur, prev=prev,
                              wow=pct(cur, prev), avg4=avg4, fcst=pct(cur, fcst) if fcst else None,
                              stock=stock, dos=stock / avg4 * 7 if avg4 else None))
 
@@ -123,7 +128,7 @@ def build(d, db, week):
     for key, label in SERIES.items():
         f = so[so.sheet.isin(ok) & (so.series == key)]
         c, p = f[f.w == week].v.sum(), f[f.w == week - 1].v.sum()
-        ser.append(dict(series=label, so=c, wow=pct(c, p), share=c / cur_all if cur_all else None))
+        ser.append(dict(series=label, so=c, prev=p, wow=pct(c, p), share=c / cur_all if cur_all else None))
 
     # 机型涨跌（全部已填 sheet 合计）
     f = so[so.sheet.isin(ok) & (so.code != "Others")]
@@ -177,7 +182,7 @@ def render(m, psi_name, extra):
     esc = html.escape
 
     def tile(k):
-        sub = [f"环比 {fpct(k['wow'])}", f"对 4 周均 {fpct(k['vs4'])}"]
+        sub = [f"环比 {fpct(k['wow'])}（上周 {fmt(k['prev'])}）", f"对 4 周均 {fpct(k['vs4'])}"]
         if k["fcst"] is not None:
             sub.append(f"对预测 {fpct(k['fcst'])}")
         return (f'<div class="tile"><div class="tile-label">{esc(k["label"])} SO</div>'
@@ -187,7 +192,7 @@ def render(m, psi_name, extra):
     tiles = "".join(tile(k) for k in m["kpis"])
     dbk = m["db"]
     tiles += (f'<div class="tile"><div class="tile-label">DB 库存</div><div class="hero">{fmt(dbk["stock"])}</div>'
-              f'<div class="tile-sub">环比 {fpct(dbk["wow"])}</div>'
+              f'<div class="tile-sub">环比 {fpct(dbk["wow"])}（上周 {fmt(dbk["prev"])}）</div>'
               f'<div class="tile-sub">{" · ".join(f"{k} {fmt(v)}" for k, v in dbk["by"].items())}</div></div>')
 
     def status_cell(st):
@@ -200,14 +205,14 @@ def render(m, psi_name, extra):
     for c in m["channels"]:
         if not c["filled"]:
             ch_rows.append(f'<tr class="muted"><td>{esc(c["sheet"])}</td><td>{esc(c["ch"])}</td>'
-                           f'<td colspan="7">本周还没填</td></tr>')
+                           f'<td colspan="8">本周还没填</td></tr>')
             continue
         ch_rows.append(f'<tr><td>{esc(c["sheet"])}</td><td>{esc(c["ch"])}</td><td class="num">{fmt(c["so"])}</td>'
-                       f'<td class="num">{fpct(c["wow"])}</td><td class="num">{fmt(c["avg4"])}</td>'
+                       f'<td class="num">{fmt(c["prev"])}</td><td class="num">{fpct(c["wow"])}</td><td class="num">{fmt(c["avg4"])}</td>'
                        f'<td class="num">{fpct(c["fcst"])}</td><td class="num">{fmt(c["stock"])}</td>'
                        f'<td class="num">{fmt(c["dos"])}</td>{status_cell(dos_status(c["dos"]))}</tr>')
     ser_rows = "".join(f'<tr><td>{esc(s["series"])}</td><td class="num">{fmt(s["so"])}</td>'
-                       f'<td class="num">{fpct(s["wow"])}</td><td class="num">'
+                       f'<td class="num">{fmt(s["prev"])}</td><td class="num">{fpct(s["wow"])}</td><td class="num">'
                        f'{"—" if s["share"] is None else f"{s["share"]:.0%}"}</td></tr>' for s in m["series"])
 
     def mover_rows(lst):
@@ -226,6 +231,7 @@ def render(m, psi_name, extra):
         "{{DOWNS}}", mover_rows(m["downs"])).replace("{{DATA}}", data).replace(
         "{{DOS_HIGH}}", str(DOS_HIGH)).replace("{{DOS_LOW}}", str(DOS_LOW)).replace(
         "{{INVENTORY}}", extra["inventory"]).replace("{{ALERTS}}", extra["alerts"]).replace(
+        "{{SOMOVE}}", extra["somove"]).replace("{{SOFC}}", extra["sofc"]).replace("{{REVIEW}}", extra["review"]).replace(
         "{{ROADMAP}}", extra["roadmap"]).replace("{{FORECAST}}", extra["forecast"]).replace("{{QUALITY}}", extra["quality"])
 
 
@@ -270,9 +276,18 @@ padding:6px 10px;font-size:12.5px;box-shadow:0 4px 14px rgba(0,0,0,.12);display:
 .foot{color:var(--text-muted);font-size:12px;margin-top:16px}
 details summary{cursor:pointer;color:var(--text-secondary);font-size:12.5px;margin-top:8px}
 .tabs{display:flex;flex-wrap:wrap;gap:4px;margin-top:16px;border-bottom:1px solid var(--border)}
-.tabs a{padding:8px 14px;color:var(--text-secondary);text-decoration:none;border-bottom:2px solid transparent;margin-bottom:-1px}
+.tabs a{padding:8px 14px;color:var(--text-secondary);text-decoration:none;border-bottom:2px solid transparent;margin-bottom:-1px;cursor:grab;user-select:none;position:relative}
+.tabs a:active{cursor:grabbing}
+.tabs a.dragging{opacity:0.3;border-bottom:2px dashed var(--series-1)}
+.tabs a.drag-over{border-top:2px solid var(--series-1)}
 .tabs a[aria-selected="true"]{color:var(--text-primary);border-bottom-color:var(--series-1);font-weight:600}
 section[role=tabpanel]{display:none}section[role=tabpanel].on{display:block}
+.sortable{transition:opacity 0.2s}.sortable.dragging{opacity:0.4;border:2px dashed var(--series-1)}
+.drag-handle{cursor:grab;color:var(--text-muted);margin-right:6px;user-select:none;font-size:14px;display:inline-block;padding:0 4px}
+.drag-handle:hover{color:var(--series-1)}
+.drag-handle:active{cursor:grabbing}
+#sortable-cards>.sortable{margin-top:16px}
+#sortable-cards>.sortable.drag-over{border-top:3px solid var(--series-1)}
 .hint{color:var(--text-secondary);font-size:12.5px;margin:-4px 0 12px}.small{font-size:12px;color:var(--text-secondary)}
 .code{color:var(--text-muted);font-size:11.5px}.scroll{overflow-x:auto}td.muted{color:var(--text-muted)}
 .legend-row{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}
@@ -284,34 +299,40 @@ td.num.serious{color:#c5552b;font-weight:600}td.heat:focus,td.heat:hover{outline
 </style></head>
 <body><div class="viz-root"><div class="wrap">
 <header><h1>PSI 看板</h1><p>{{WEEK}} · 数据来源：{{SOURCE}}</p></header>
-<nav class="tabs" role="tablist">
-<a role="tab" href="#overview">周度总览</a><a role="tab" href="#inventory">库存健康</a><a role="tab" href="#alerts">预警清单</a>
-<a role="tab" href="#roadmap">新品与退市</a><a role="tab" href="#forecast">预测准确度</a><a role="tab" href="#quality">数据质量</a></nav>
+<nav class="tabs" role="tablist" id="tab-bar">
+<a role="tab" href="#overview" draggable="true">周度总览</a><a role="tab" href="#review" draggable="true">本周波动归因</a><a role="tab" href="#sofc" draggable="true">SO 预实分析</a><a role="tab" href="#alerts" draggable="true">预警清单</a>
+<a role="tab" href="#somove" draggable="true">SO 归因与渠道</a><a role="tab" href="#inventory" draggable="true">库存健康</a>
+<a role="tab" href="#roadmap" draggable="true">新品与退市</a><a role="tab" href="#forecast" draggable="true">预测准确度</a><a role="tab" href="#quality" draggable="true">数据质量</a></nav>
 <section id="overview" role="tabpanel">
 <div class="tiles">{{TILES}}</div>
-<div class="card"><h2>本周提示</h2><ul class="notes">{{NOTES}}</ul></div>
-<div class="grid2">
- <div class="card"><h2>每周 SO</h2><div class="legend"><span><i style="background:var(--series-1)"></i>公开市场</span>
+<div id="sortable-cards">
+<div class="card sortable"><h2><span class="drag-handle" draggable="true" title="拖拽排序">⠿</span> 本周提示</h2><ul class="notes">{{NOTES}}</ul></div>
+<div class="grid2 sortable">
+ <div class="card"><h2><span class="drag-handle" draggable="true" title="拖拽排序">⠿</span> 每周 SO</h2><div class="legend"><span><i style="background:var(--series-1)"></i>公开市场</span>
  <span><i style="background:var(--series-2)"></i>运营商</span></div><div class="chart" id="c-so"></div>
  <details><summary>表格</summary><div id="t-so"></div></details></div>
  <div class="card"><h2>渠道库存</h2><div class="legend"><span><i style="background:var(--series-1)"></i>公开市场</span>
  <span><i style="background:var(--series-2)"></i>运营商</span></div><div class="chart" id="c-stock"></div>
  <details><summary>表格</summary><div id="t-stock"></div></details></div>
 </div>
-<div class="card"><h2>分渠道</h2><table><thead><tr><th>渠道</th><th>类型</th><th class="num">本周 SO</th><th class="num">环比</th>
+<div class="card sortable"><h2><span class="drag-handle" draggable="true" title="拖拽排序">⠿</span> 分渠道</h2><table><thead><tr><th>渠道</th><th>类型</th><th class="num">本周 SO</th><th class="num">上周 SO</th><th class="num">环比</th>
 <th class="num">近 4 周均</th><th class="num">对预测</th><th class="num">库存</th><th class="num">够卖天数</th><th>状态</th></tr></thead>
 <tbody>{{CHANNELS}}</tbody></table></div>
-<div class="grid2">
- <div class="card"><h2>分系列</h2><table><thead><tr><th>系列</th><th class="num">本周 SO</th><th class="num">环比</th>
+<div class="grid2 sortable">
+ <div class="card"><h2><span class="drag-handle" draggable="true" title="拖拽排序">⠿</span> 分系列</h2><table><thead><tr><th>系列</th><th class="num">本周 SO</th><th class="num">上周 SO</th><th class="num">环比</th>
  <th class="num">占比</th></tr></thead><tbody>{{SERIES}}</tbody></table></div>
- <div class="card"><h2>本周涨得最多</h2><table><thead><tr><th>机型</th><th>代码</th><th class="num">上周</th><th class="num">本周</th>
+ <div class="card"><h2>本周涨跌</h2><table><thead><tr><th>机型</th><th>代码</th><th class="num">上周</th><th class="num">本周</th>
  <th class="num">变化</th></tr></thead><tbody>{{UPS}}</tbody></table>
  <h2 style="margin-top:16px">本周跌得最多</h2><table><thead><tr><th>机型</th><th>代码</th><th class="num">上周</th>
  <th class="num">本周</th><th class="num">变化</th></tr></thead><tbody>{{DOWNS}}</tbody></table></div>
 </div>
+</div>
 </section>
 <section id="inventory" role="tabpanel">{{INVENTORY}}</section>
 <section id="alerts" role="tabpanel">{{ALERTS}}</section>
+<section id="somove" role="tabpanel">{{SOMOVE}}</section>
+<section id="sofc" role="tabpanel">{{SOFC}}</section>
+<section id="review" role="tabpanel">{{REVIEW}}</section>
 <section id="roadmap" role="tabpanel">{{ROADMAP}}</section>
 <section id="forecast" role="tabpanel">{{FORECAST}}</section>
 <section id="quality" role="tabpanel">{{QUALITY}}</section>
@@ -369,6 +390,76 @@ document.querySelectorAll('.tabs a').forEach(a=>a.addEventListener('click',e=>{e
 addEventListener('hashchange',()=>show(location.hash.slice(1)));
 let h0='';try{h0=location.hash.slice(1)}catch(e){} show(h0||'overview');
 draw(); matchMedia('(prefers-color-scheme: dark)').addEventListener('change',draw);
+// ---- 周度总览卡片拖拽排序（localStorage 记忆） ----
+(function(){
+  const box=document.getElementById('sortable-cards'); if(!box) return;
+  try{
+    const saved=JSON.parse(localStorage.getItem('psi_card_order')||'[]');
+    saved.forEach(id=>{const el=box.querySelector(`[data-card-id="${id}"]`); if(el) box.appendChild(el)});
+  }catch(e){}
+  let dragEl=null;
+  box.querySelectorAll(':scope > .sortable').forEach((el,i)=>{
+    if(!el.dataset.cardId) el.dataset.cardId='card-'+i;
+  });
+  // 拖拽源 = .drag-handle 句柄，拖的是整个父卡片
+  box.querySelectorAll('.drag-handle').forEach(handle=>{
+    handle.addEventListener('dragstart',e=>{
+      dragEl=handle.closest('.sortable');
+      if(!dragEl) return;
+      dragEl.classList.add('dragging');
+      e.dataTransfer.effectAllowed='move';
+      e.dataTransfer.setData('text/plain','');
+    });
+    handle.addEventListener('dragend',()=>{
+      if(dragEl){dragEl.classList.remove('dragging');dragEl=null}
+      box.querySelectorAll('.sortable').forEach(c=>c.classList.remove('drag-over'));
+      const ids=[...box.querySelectorAll(':scope > .sortable')].map(c=>c.dataset.cardId);
+      try{localStorage.setItem('psi_card_order',JSON.stringify(ids))}catch(e){}
+    });
+  });
+  box.addEventListener('dragover',e=>{
+    e.preventDefault(); e.dataTransfer.dropEffect='move';
+    if(!dragEl) return;
+    const siblings=[...box.querySelectorAll(':scope > .sortable:not(.dragging)')];
+    const next=siblings.find(s=>{const r=s.getBoundingClientRect();return e.clientY < r.top + r.height/2});
+    siblings.forEach(s=>s.classList.remove('drag-over'));
+    if(next){next.classList.add('drag-over');box.insertBefore(dragEl,next)}
+    else box.appendChild(dragEl);
+  });
+  box.addEventListener('drop',e=>e.preventDefault());
+})();
+// ---- 页签拖拽排序（localStorage 记忆） ----
+(function(){
+  const bar=document.getElementById('tab-bar'); if(!bar) return;
+  try{
+    const saved=JSON.parse(localStorage.getItem('psi_tab_order')||'[]');
+    saved.forEach(href=>{const el=bar.querySelector(`a[href="${href}"]`); if(el) bar.appendChild(el)});
+  }catch(e){}
+  let dragTab=null;
+  bar.querySelectorAll('a').forEach(a=>{
+    a.addEventListener('dragstart',e=>{
+      dragTab=a; a.classList.add('dragging');
+      e.dataTransfer.effectAllowed='move';
+      e.dataTransfer.setData('text/plain','');
+    });
+    a.addEventListener('dragend',()=>{
+      a.classList.remove('dragging'); dragTab=null;
+      bar.querySelectorAll('a').forEach(t=>t.classList.remove('drag-over'));
+      const hrefs=[...bar.querySelectorAll('a')].map(t=>t.getAttribute('href'));
+      try{localStorage.setItem('psi_tab_order',JSON.stringify(hrefs))}catch(e){}
+    });
+  });
+  bar.addEventListener('dragover',e=>{
+    e.preventDefault(); e.dataTransfer.dropEffect='move';
+    if(!dragTab) return;
+    const siblings=[...bar.querySelectorAll('a:not(.dragging)')];
+    const next=siblings.find(s=>{const r=s.getBoundingClientRect();return e.clientX < r.left + r.width/2});
+    siblings.forEach(s=>s.classList.remove('drag-over'));
+    if(next){next.classList.add('drag-over');bar.insertBefore(dragTab,next)}
+    else bar.appendChild(dragTab);
+  });
+  bar.addEventListener('drop',e=>e.preventDefault());
+})();
 </script></body></html>
 """
 
@@ -380,23 +471,49 @@ def latest_week(d):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="生成 PSI 看板（本地 HTML，六页）")
+    ap = argparse.ArgumentParser(description="生成 PSI 看板（本地 HTML，九页）")
     ap.add_argument("--week", type=int, help="默认：PSI 里一半以上渠道已经填了 SO 的最近一周")
     ap.add_argument("--psi", default=str(PSI_FILE))
     ap.add_argument("--out", help="输出文件夹；默认 W{周}/（没有就新建）")
+    ap.add_argument("--table", help="预实分析表 xlsx：波动归因页沿用上面写过的归因")
+    ap.add_argument("--draft", action="store_true", help="检查没过也出一份草稿（文件名和页面上都标草稿）")
     a = ap.parse_args()
-    d = extract(a.psi)
+    psi = load(a.psi)
+    d = extract(a.psi, psi)
     week = a.week or latest_week(d)
+    block, warn = check_dashboard(psi, week)
+    for w in warn:
+        print(f"提醒：{w}")
+    if block and not a.draft:
+        print(f"W{week} 的数还没齐，先不出看板：")
+        for b in block:
+            print(f"  - {b}")
+        print("补齐后重新导出 PSI 再来；只想先看看就加 --draft 出草稿。")
+        raise SystemExit(EXIT_NOT_READY)
     m = build(d, db_stock(a.psi), week)
     rm_path = pages.latest_roadmap()
-    roadmap = pages.parse_roadmap(rm_path, a.psi) if rm_path else []
-    extra = dict(inventory=pages.page_inventory(d, week), alerts=pages.page_alerts(d, week),
-                 roadmap=pages.page_roadmap(d, week, roadmap, rm_path.name if rm_path else ""),
-                 forecast=pages.page_forecast(d, week), quality=pages.page_quality(d, week))
+    roadmap = pages.parse_roadmap(rm_path, a.psi) if rm_path else pages.parse_psi_roadmap(a.psi)
+    rm_name = rm_path.name if rm_path else f"{Path(a.psi).name} 内置 roadmap"
+    # 本周没填的页，其他各页的所有周都不算它，环比才是同口径
+    missing = [s for s in OM + OP if not filled(d, s, week)]
+    dq, d = d, d[~d.sheet.isin(missing)]
+    review = so_review.page(so_review.load_review(psi, week, a.table))
+    extra = dict(review=review, inventory=pages.page_inventory(d, week), alerts=pages.page_alerts(d, week),
+                 somove=pages.page_so_moves(d, week), sofc=page_sofc(d, week),
+                 roadmap=pages.page_roadmap(d, week, roadmap, rm_name),
+                 forecast=pages.page_forecast(d, week), quality=pages.page_quality(dq, week))
     out = Path(a.out) if a.out else ROOT / f"W{week}"
     out.mkdir(parents=True, exist_ok=True)
-    path = out / f"W{week}_PSI看板.html"
-    path.write_text(render(m, Path(a.psi).name, extra), encoding="utf-8")
+    page = render(m, Path(a.psi).name, extra)
+    if block:
+        items = "".join(f"<li>{html.escape(b)}</li>" for b in block)
+        if missing:
+            items += f'<li><b>下面各页的数和环比都不含：{"、".join(missing)}</b></li>'
+        banner = (f'<div class="card" style="border:2px solid #d03b3b;margin-bottom:16px"><h2>草稿，数据不全，不要转发</h2>'
+                  f'<ul class="notes">{items}</ul></div>')
+        page = page.replace('<nav class="tabs"', banner + '<nav class="tabs"', 1)
+    path = out / f"W{week}_PSI看板{'_草稿' if block else ''}.html"
+    path.write_text(page, encoding="utf-8")
     print(path)
 
 
