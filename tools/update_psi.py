@@ -17,6 +17,7 @@ import re
 import zipfile
 from pathlib import Path
 
+import openpyxl
 import pandas as pd
 from openpyxl.utils import column_index_from_string, get_column_letter
 
@@ -63,6 +64,13 @@ def write_pastable(frames, path, start_rows):
         ]}).to_excel(xw, sheet_name="说明", index=False)
 
 
+def already_there(psi, name, week):
+    """DB 页里这一周已经有行的经销商（再追加就会翻倍）。"""
+    ws = openpyxl.load_workbook(psi, read_only=True)[name]
+    ws.reset_dimensions()
+    return {r[1] for r in ws.iter_rows(min_row=3, max_col=2, values_only=True) if len(r) > 1 and r[0] == week and r[1]}
+
+
 def set_cell(xml, ref, value):
     """把单元格换成数字，保留样式；单元格不存在就按列顺序插进这一行。"""
     m = re.search(rf'<c r="{ref}"([^>]*?)(?:/>|>.*?</c>)', xml, re.S)
@@ -87,15 +95,19 @@ def set_cell(xml, ref, value):
     return xml[:pos] + new + xml[pos:], True
 
 
-def ka_edits(week, inbox, psi):
+def ka_edits(week, inbox, psi, accept_date=None):
     """{sheet: [(单元格, 数)]}，以及跳过的说明。"""
-    results, _ = build(week, inbox, psi, CONFIG, MAPPING, TTL_DIR)
+    results, _ = build(week, inbox, psi, CONFIG, MAPPING, TTL_DIR, accept_date)
     edits, skipped = {}, []
     for sheet, res in results.items():
         t = summarize(res)
         missing = [p.name for p in res["parts"] if not p.files]
         if t is None or missing:
             skipped.append(f"{sheet}：缺 {'、'.join(missing) or '全部文件'}，整页不写")
+            continue
+        short = [w for p in res["parts"] if p.short for w in p.skipped + p.warnings]
+        if short:
+            skipped.append(f"{sheet}：文件不全（{'；'.join(short)}），整页不写")
             continue
         col = get_column_letter(res["sheet"].week_col(week) + 1)  # get() 的列号比 Excel 少 1
         cells = []
@@ -119,6 +131,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--extra", nargs="*", default=[], help="另外要追加进 DB 的表（如 POCO 补录）")
     ap.add_argument("--only-ka", action="store_true", help="只写 OM / 运营商各页，不动 DB（验证用）")
+    ap.add_argument("--accept-date", help="同 psi_tool.run：客户写错日期的文件也照读（正则）")
     a = ap.parse_args()
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -129,6 +142,10 @@ def main():
     paths = sheet_paths(zin)
     changed, starts, lines = {}, {}, []
     for name in SHEETS:
+        have = already_there(a.psi, name, a.week) if name in frames else set()
+        if have:
+            frames[name] = frames[name][~frames[name]["B"].isin(have)]
+            lines.append(f"{name}：PSI 里已经有 W{a.week} 的 {'、'.join(sorted(have))}，没有重复追加")
         parts = [df for df in (extra.get(name), frames.get(name)) if df is not None and len(df)]
         if not parts:
             continue
@@ -145,7 +162,7 @@ def main():
         starts[name] = last + 1 + n_extra  # 可粘贴表只放当周的行，从补录行之后开始
         lines.append(f"{name}：追加 {len(df)} 行（第 {last + 1}–{r} 行）")
 
-    edits, skipped = ka_edits(a.week, a.inbox, a.psi)
+    edits, skipped = ka_edits(a.week, a.inbox, a.psi, a.accept_date)
     for sheet, cells in edits.items():
         p = paths[sheet]
         xml = changed.get(p) or zin.read(p).decode("utf-8")
@@ -161,6 +178,7 @@ def main():
             data = changed.get(info.filename)
             zout.writestr(info, data.encode("utf-8") if data is not None else zin.read(info.filename),
                           compress_type=info.compress_type)
+    frames = {k: v for k, v in frames.items() if len(v)}
     if frames:
         pastable = out.parent / f"W{a.week}_DB可粘贴.xlsx"
         write_pastable(frames, pastable, starts)

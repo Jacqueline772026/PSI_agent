@@ -27,6 +27,13 @@ $args2 = @('-m', 'tools.dashboard')
 if ($week -match '^\d+$') { $args2 += @('--week', $week) }
 Say '正在生成（大约 1 分钟）...'
 $out = & $VPy @args2 2>$null
+if ($LASTEXITCODE -eq 3) {  # 数还没齐
+    $out | ForEach-Object { Say $_ 'Yellow' }
+    $yes = Read-Host '要先出一份草稿看看吗？输入 y 回车出草稿，直接回车退出'
+    if ($yes -notmatch '^[Yy]$') { exit 0 }
+    $args2 += '--draft'
+    $out = & $VPy @args2 2>$null
+}
 if ($LASTEXITCODE -ne 0 -or -not $out) {
     Say '生成失败，下面是详细信息：' 'Red'
     & $VPy @args2

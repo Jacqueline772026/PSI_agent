@@ -61,9 +61,16 @@ python3 -m venv .venv
 # 6. 在上周 PSI 上生成这一周的工具版 PSI + DB 可粘贴表（手工版做完后可逐格对比）
 .venv/bin/python -m tools.update_psi --week 45 --inbox "W45/W45原始文件" --psi 上周PSI.xlsx --out "W45/PSI_W45_工具版.xlsx"
 
-# 7. PSI 填完后生成看板（总览 / 库存 / 预警 / Roadmap / 预测 / 数据质量），输出 W45/W45_PSI看板.html
+# 7. PSI 填完后生成看板（九页：总览 / 本周波动归因 / SO 预实 / 预警 / 渠道 / 库存 / Roadmap / 预测 / 数据质量）
+#    数没齐时会停下；只想先看就加 --draft。加 --table 预实分析表.xlsx 会沿用表里上周写的归因
 .venv/bin/python -m tools.dashboard --week 45
+
+# 8. 公开市场 SO 波动归因：哪个渠道、哪个机型拉动了涨跌，按品类汇总，输出 W45/W45_SO波动归因.xlsx
+#    人工改的归因写进 W45/W45_归因.json 再跑一次；没交周报的渠道两周都不算，不拿预测当实际
+.venv/bin/python -m tools.so_review --week 45 --table 预实分析表.xlsx
 ```
+
+各脚本的详细说明见 [docs/脚本功能手册.md](docs/脚本功能手册.md)。
 
 ## 文件夹
 

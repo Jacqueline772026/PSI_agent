@@ -173,6 +173,7 @@ def main():
     used_prev = override_current(data, a.week - 1, a.prev_inbox, a.psi) if a.prev_inbox else []
     detail, series = build_tables(data, info, a.week, a.first)
     mdf, mser, mmom, mweeks = monthly(data, info, a.week)
+    Path(a.out).mkdir(parents=True, exist_ok=True)
     out = Path(a.out) / f"W{a.week}_SO周报.xlsx"
     with pd.ExcelWriter(out) as xw:
         series.to_excel(xw, sheet_name="系列汇总")
